@@ -30,6 +30,7 @@ import { getTimelineElementIdentity } from "../lib/timelineElementHelpers";
 import type { TimelineLogicalRow } from "./timelineKeyboardNavigation";
 import { timelineClipFocusId } from "./timelineNavigationIdentity";
 import { useTimelineKeyboardActor } from "./useTimelineKeyboardActor";
+import type { TimelineClipRenderContext } from "./TimelineTypes";
 
 interface TimelineLanesProps extends TimelineLaneBaseProps {
   /** Live-derived by TimelineCanvas from {@link TimelineLaneBaseProps.draggedClip}. */
@@ -57,6 +58,7 @@ export function TimelineLanes({
   rowsVirtualized,
   clipIndex,
   renderTimeRange,
+  visibleTimeRange,
   pinnedClipIdentities,
   trackOrder,
   tracks,
@@ -332,6 +334,19 @@ export function TimelineLanes({
                       getTimelineElementIdentity(draggedElement) === elementKey;
                     if (isDraggingClip) return null;
                     const previewElement = getPreviewElement(el);
+                    const isInteractive =
+                      isSelected || hoveredClip === clipKey || pinnedClipIdentities.has(clipKey);
+                    const intersectsVisible =
+                      previewElement.start < visibleTimeRange.end &&
+                      previewElement.start + previewElement.duration > visibleTimeRange.start;
+                    const renderContext: TimelineClipRenderContext = {
+                      priority: isInteractive
+                        ? "interaction"
+                        : intersectsVisible
+                          ? "visible"
+                          : "overscan",
+                      rich: isInteractive,
+                    };
                     // Passenger of a live multi-drag: preserve the formation without changing
                     // the passenger's timeline data until the owning drag commits.
                     const isPassenger =
@@ -475,15 +490,11 @@ export function TimelineLanes({
                               }
                               return;
                             }
-                            // Plain click single-selects: drop any marquee multi-selection.
-                            // Only a click on the PRIMARY selection toggles it off — a click
-                            // on a marquee-selected clip narrows the selection to that clip.
-                            const hadMultiSelection = selectedElementIds.size > 0;
-                            usePlayerStore.getState().clearSelectedElementIds();
-                            const nextElement =
-                              selectedElementId === elementKey && !hadMultiSelection ? null : el;
-                            setSelectedElementId(nextElement ? elementKey : null);
-                            onSelectElement?.(nextElement);
+                            // A clip click is an idempotent selection. Empty timeline space
+                            // owns deselection; toggling here made a second click look like a
+                            // failed selection and could clear preview focus during iframe sync.
+                            setSelectedElementId(elementKey);
+                            onSelectElement?.(el);
                           }
                         }
                         onDoubleClick={(e) => {
@@ -497,6 +508,7 @@ export function TimelineLanes({
                           clipStyle,
                           renderClipContent,
                           renderClipOverlay,
+                          renderContext,
                         )}
                       </TimelineClip>
                     );
