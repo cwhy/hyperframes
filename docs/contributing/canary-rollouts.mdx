@@ -156,14 +156,36 @@ is the one that must land on target.
 (1/7/14/30 days). The instantaneous share should stay flat at 10%; the
 cumulative enrolled-install count should grow with id churn.
 
-**3. Stability — does any install ever change cohort?** MUST be zero. A single
-id reporting both `true` and `false` at a fixed percentage means something is
-broken: memoization, a registry edit mid-window, or two code paths
-disagreeing. One innocent explanation to rule out first on a small-nonzero
-read: events carry the assignment but not the decision *reason*, so a dev
-toggling `HF_CANARY_CALIBRATION_10=on/off` mid-window is indistinguishable
-from a real flip. Emitting a reason property is deliberately skipped — add it
-only if this check comes back dirty.
+**3. Stability — does any install ever change cohort?** Should be zero, with
+two known-innocent exceptions below. A single id reporting both `true` and
+`false` at a fixed percentage otherwise means something is broken:
+memoization, a registry edit mid-window, or two code paths disagreeing.
+
+Rule these out before treating a small-nonzero read as a bucketer defect:
+
+- **A dev toggling an override.** Events carry the assignment but not the
+  decision *reason*, so `HF_CANARY_CALIBRATION_10=on/off` mid-window is
+  indistinguishable from a real flip. Emitting a reason property is
+  deliberately skipped — add it only if this check comes back dirty.
+- **The first-mint race, on a machine's very first runs.** Two CLI processes
+  started concurrently before `install-state.json` exists each mint their own
+  `bucketSeed`; the last writer wins the file, and the loser keeps its
+  in-memory seed for its own process lifetime. Both then report under
+  different seeds, so they can land in opposite cohorts. Observed once
+  pre-release, on 1 install of 15: two `cli_command` events at the same
+  millisecond carrying inverse assignments for both calibration canaries,
+  then permanently stable afterwards.
+
+  This is bounded and self-healing — it can only happen before the seed is
+  first persisted, and it cannot recur on that machine — so it is accepted
+  rather than fixed. It does mean check 3's floor is not exactly zero at fleet
+  scale: expect a small population of installs whose *earliest* events
+  disagree and whose later events never do. A flip that appears **after** an
+  install has a settled history is not this, and is a real defect.
+
+  Serializing the first mint would need cross-process file locking in the
+  telemetry config path, which is a worse trade than a one-time cohort
+  ambiguity on a first run.
 
 **4. Cross-surface agreement — do CLI and Studio agree for the same install?**
 A CLI-launched Studio adopts the CLI's id, so the same install must report the
@@ -178,8 +200,11 @@ correlated and every canary hits the same unlucky cohort).
 
 ### What passing looks like, and what cannot be fixed
 
-Checks 1, 3 and 4 should pass outright — they are properties of the design,
-and failing any of them is a bug to fix before shipping a real rollout.
+Checks 1 and 4 should pass outright — they are properties of the design, and
+failing either is a bug to fix before shipping a real rollout. Check 3 should
+pass apart from the first-mint race described above, whose signature is
+distinctive: disagreement confined to an install's earliest events, never
+recurring once it has a settled history.
 
 Check 2 will NOT come back flat, and that is expected rather than a defect.
 Per-install cohorts never flip, but a *person* who wipes their config gets a
