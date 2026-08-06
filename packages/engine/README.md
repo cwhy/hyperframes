@@ -66,6 +66,20 @@ await browserLease.release();
 
 Most users should use `@hyperframes/producer` or the `hyperframes` CLI instead of calling the engine directly.
 
+## Strict Chromium sandbox mode
+
+HyperFrames keeps its existing browser launch behavior by default for backwards compatibility. A trusted Linux renderer can opt into a fail-closed Chromium process sandbox and site isolation profile with:
+
+```bash
+PRODUCER_BROWSER_SANDBOX_MODE=strict hyperframes render ./composition
+```
+
+Strict mode refuses to launch on Linux unless HyperFrames can verify that it is running as a non-root user. It also omits `--no-sandbox`, `--disable-setuid-sandbox`, and `--no-zygote`, enables `--site-per-process`, and prevents the normal render engine from disabling site isolation. The host or container must provide a working Chromium sandbox; HyperFrames does not fall back to an unsafe launch when strict mode fails.
+
+This setting governs browsers launched by the render engine. Auxiliary CLI commands that launch their own browser are outside this contract.
+
+Trusted renderer health checks can additionally set `PRODUCER_SANDBOX_STATUS_PATH` to an absolute file path. Before any composition page is opened, HyperFrames uses the final render browser itself to load `chrome://sandbox` and atomically writes a bounded, mode-`0600` JSON status record. The browser launch fails if that opted-in capture cannot complete. This record is runtime diagnostic evidence, not a cryptographic attestation or a substitute for container isolation.
+
 ## Documentation
 
 Full documentation: [hyperframes.heygen.com/packages/engine](https://hyperframes.heygen.com/packages/engine)
