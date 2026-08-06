@@ -25,6 +25,7 @@ import {
   type BrowserLease,
   type CaptureMode,
 } from "./browserLeasePool.js";
+import { captureBrowserSandboxStatus } from "./browserSandboxStatus.js";
 
 export { BrowserLeasePool } from "./browserLeasePool.js";
 export type {
@@ -653,6 +654,7 @@ async function launchBrowser(
       }
     }
 
+    await captureBrowserSandboxStatus(browser);
     return { browser, captureMode };
   } catch (error) {
     await browser?.close().catch(() => {});

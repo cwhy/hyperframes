@@ -782,3 +782,46 @@ describe("browser pool", () => {
     await acquirePromise.catch(() => {});
   });
 });
+
+describe("browser sandbox status launch gate", () => {
+  const originalStatusPath = process.env.PRODUCER_SANDBOX_STATUS_PATH;
+
+  afterEach(async () => {
+    if (originalStatusPath === undefined) {
+      delete process.env.PRODUCER_SANDBOX_STATUS_PATH;
+    } else {
+      process.env.PRODUCER_SANDBOX_STATUS_PATH = originalStatusPath;
+    }
+    await drainBrowserPool();
+    _setPuppeteerForTests(undefined);
+  });
+
+  it("closes Chromium and rejects acquisition when the opted-in status capture fails", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "hf-sandbox-gate-"));
+    const close = vi.fn().mockResolvedValue(undefined);
+    const browser = {
+      connected: true,
+      version: vi.fn().mockResolvedValue("HeadlessChrome/131.0.0.0"),
+      process: vi.fn().mockReturnValue({ pid: 4242, kill: vi.fn(), killed: false }),
+      newPage: vi.fn().mockResolvedValue({
+        goto: vi.fn().mockRejectedValue(new Error("sandbox status unavailable")),
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+      close,
+      disconnect: vi.fn(),
+    } as unknown as Browser;
+    _setPuppeteerForTests({
+      launch: vi.fn().mockResolvedValue(browser),
+    } as unknown as PuppeteerNode);
+    process.env.PRODUCER_SANDBOX_STATUS_PATH = join(directory, "status.json");
+
+    try {
+      await expect(
+        acquireBrowser(["--no-sandbox"], { enableBrowserPool: false, forceScreenshot: true }),
+      ).rejects.toThrow("sandbox status unavailable");
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
