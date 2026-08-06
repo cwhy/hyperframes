@@ -11,6 +11,13 @@ import { existsSync, readdirSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
 import { DEFAULT_CONFIG, type EngineConfig } from "../config.js";
+import {
+  assertBrowserSandboxRuntime,
+  buildDisabledBrowserFeaturesArg,
+  getBrowserSandboxLaunchArgs,
+  getBrowserSandboxProcessArgs,
+  resolveBrowserSandboxMode,
+} from "./browserSandbox.js";
 import { getSystemTotalMb, LOW_MEMORY_TOTAL_MB_THRESHOLD } from "./systemMemory.js";
 import {
   BrowserLeasePool,
@@ -449,9 +456,10 @@ async function getPuppeteerOrNull(): Promise<PuppeteerNode | null> {
 }
 
 function getHardwareGpuProbeArgs(platform: NodeJS.Platform): string[] {
+  const browserSandboxMode = resolveBrowserSandboxMode();
+  assertBrowserSandboxRuntime(browserSandboxMode);
   return [
-    "--no-sandbox",
-    "--disable-setuid-sandbox",
+    ...getBrowserSandboxLaunchArgs(browserSandboxMode),
     "--disable-dev-shm-usage",
     "--enable-webgl",
     "--ignore-gpu-blocklist",
@@ -761,6 +769,8 @@ export function buildChromeArgs(
   options: BuildChromeArgsOptions,
   config?: Partial<Pick<EngineConfig, "browserGpuMode" | "disableGpu" | "chromePath">>,
 ): string[] {
+  const browserSandboxMode = resolveBrowserSandboxMode();
+  assertBrowserSandboxRuntime(browserSandboxMode);
   const platform = options.platform ?? process.platform;
   const gpuDisabled = config?.disableGpu ?? DEFAULT_CONFIG.disableGpu;
   const browserGpuMode = gpuDisabled
@@ -771,8 +781,7 @@ export function buildChromeArgs(
   // appear in Puppeteer's defaults, Playwright, Remotion, and Chrome's own
   // headless-shell guidance.
   const chromeArgs = [
-    "--no-sandbox",
-    "--disable-setuid-sandbox",
+    ...getBrowserSandboxLaunchArgs(browserSandboxMode),
     "--disable-dev-shm-usage",
     CANVAS_DRAW_ELEMENT_FEATURE_FLAG,
     "--enable-webgl",
@@ -800,13 +809,23 @@ export function buildChromeArgs(
     "--disable-domain-reliability",
     "--disable-print-preview",
     "--no-pings",
-    "--no-zygote",
+    ...getBrowserSandboxProcessArgs(browserSandboxMode),
     // Memory — scale GPU budget to available system RAM
     `--force-gpu-mem-available-mb=${getGpuMemBudgetMb()}`,
     "--disk-cache-size=268435456",
     ...getLowMemoryFlags(),
     // Disable features that add overhead
-    "--disable-features=AudioServiceOutOfProcess,IsolateOrigins,site-per-process,Translate,BackForwardCache,IntensiveWakeUpThrottling",
+    buildDisabledBrowserFeaturesArg(
+      [
+        "AudioServiceOutOfProcess",
+        "IsolateOrigins",
+        "site-per-process",
+        "Translate",
+        "BackForwardCache",
+        "IntensiveWakeUpThrottling",
+      ],
+      browserSandboxMode,
+    ),
     // Allow AudioContext to start without a user gesture in headless Chrome.
     // Without this flag, any code path that constructs an AudioContext
     // (including GSAP tweening an <audio> element's volume) triggers the

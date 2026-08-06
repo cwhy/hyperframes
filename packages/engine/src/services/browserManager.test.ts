@@ -121,6 +121,15 @@ describe("BeginFrame capability probe", () => {
 
 describe("buildChromeArgs browser GPU mode", () => {
   const base = { width: 1920, height: 1080 };
+  const originalBrowserSandboxMode = process.env.PRODUCER_BROWSER_SANDBOX_MODE;
+
+  afterEach(() => {
+    if (originalBrowserSandboxMode === undefined) {
+      delete process.env.PRODUCER_BROWSER_SANDBOX_MODE;
+    } else {
+      process.env.PRODUCER_BROWSER_SANDBOX_MODE = originalBrowserSandboxMode;
+    }
+  });
 
   it("uses SwiftShader software GL by default for reproducible local renders", () => {
     const args = buildChromeArgs(base);
@@ -186,6 +195,20 @@ describe("buildChromeArgs browser GPU mode", () => {
     expect(args).toContain("--disable-gpu");
     expect(args).toContain("--use-angle=swiftshader");
     expect(args).not.toContain("--use-angle=metal");
+  });
+
+  it("uses the Chromium process sandbox and site isolation in strict mode", () => {
+    process.env.PRODUCER_BROWSER_SANDBOX_MODE = "strict";
+
+    const args = buildChromeArgs({ ...base, platform: "linux" });
+
+    expect(args).toContain("--site-per-process");
+    expect(args).not.toContain("--no-sandbox");
+    expect(args).not.toContain("--disable-setuid-sandbox");
+    expect(args).not.toContain("--no-zygote");
+    const disabledFeatures = args.find((arg) => arg.startsWith("--disable-features="));
+    expect(disabledFeatures).not.toContain("IsolateOrigins");
+    expect(disabledFeatures).not.toContain("site-per-process");
   });
 });
 
