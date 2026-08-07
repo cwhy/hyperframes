@@ -121,6 +121,15 @@ describe("BeginFrame capability probe", () => {
 
 describe("buildChromeArgs browser GPU mode", () => {
   const base = { width: 1920, height: 1080 };
+  const originalBrowserSandboxMode = process.env.PRODUCER_BROWSER_SANDBOX_MODE;
+
+  afterEach(() => {
+    if (originalBrowserSandboxMode === undefined) {
+      delete process.env.PRODUCER_BROWSER_SANDBOX_MODE;
+    } else {
+      process.env.PRODUCER_BROWSER_SANDBOX_MODE = originalBrowserSandboxMode;
+    }
+  });
 
   it("uses SwiftShader software GL by default for reproducible local renders", () => {
     const args = buildChromeArgs(base);
@@ -186,6 +195,34 @@ describe("buildChromeArgs browser GPU mode", () => {
     expect(args).toContain("--disable-gpu");
     expect(args).toContain("--use-angle=swiftshader");
     expect(args).not.toContain("--use-angle=metal");
+  });
+
+  it("uses the Chromium process sandbox and site isolation in strict mode", () => {
+    process.env.PRODUCER_BROWSER_SANDBOX_MODE = "strict";
+
+    const args = buildChromeArgs({ ...base, platform: "linux" });
+
+    expect(args).toContain("--site-per-process");
+    expect(args).not.toContain("--no-sandbox");
+    expect(args).not.toContain("--disable-setuid-sandbox");
+    expect(args).not.toContain("--no-zygote");
+    const disabledFeatures = args.find((arg) => arg.startsWith("--disable-features="));
+    expect(disabledFeatures).not.toContain("IsolateOrigins");
+    expect(disabledFeatures).not.toContain("site-per-process");
+  });
+
+  it("keeps site isolation in container-compatible no-sandbox mode", () => {
+    process.env.PRODUCER_BROWSER_SANDBOX_MODE = "container-compatible";
+
+    const args = buildChromeArgs({ ...base, platform: "linux" });
+
+    expect(args).toContain("--site-per-process");
+    expect(args).toContain("--no-sandbox");
+    expect(args).toContain("--disable-setuid-sandbox");
+    expect(args).toContain("--no-zygote");
+    const disabledFeatures = args.find((arg) => arg.startsWith("--disable-features="));
+    expect(disabledFeatures).not.toContain("IsolateOrigins");
+    expect(disabledFeatures).not.toContain("site-per-process");
   });
 });
 
@@ -828,5 +865,48 @@ describe("browser pool", () => {
 
     // The acquire should still resolve (the launch completed before drain closed it)
     await acquirePromise.catch(() => {});
+  });
+});
+
+describe("browser sandbox status launch gate", () => {
+  const originalStatusPath = process.env.PRODUCER_SANDBOX_STATUS_PATH;
+
+  afterEach(async () => {
+    if (originalStatusPath === undefined) {
+      delete process.env.PRODUCER_SANDBOX_STATUS_PATH;
+    } else {
+      process.env.PRODUCER_SANDBOX_STATUS_PATH = originalStatusPath;
+    }
+    await drainBrowserPool();
+    _setPuppeteerForTests(undefined);
+  });
+
+  it("closes Chromium and rejects acquisition when the opted-in status capture fails", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "hf-sandbox-gate-"));
+    const close = vi.fn().mockResolvedValue(undefined);
+    const browser = {
+      connected: true,
+      version: vi.fn().mockResolvedValue("HeadlessChrome/131.0.0.0"),
+      process: vi.fn().mockReturnValue({ pid: 4242, kill: vi.fn(), killed: false }),
+      newPage: vi.fn().mockResolvedValue({
+        goto: vi.fn().mockRejectedValue(new Error("sandbox status unavailable")),
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+      close,
+      disconnect: vi.fn(),
+    } as unknown as Browser;
+    _setPuppeteerForTests({
+      launch: vi.fn().mockResolvedValue(browser),
+    } as unknown as PuppeteerNode);
+    process.env.PRODUCER_SANDBOX_STATUS_PATH = join(directory, "status.json");
+
+    try {
+      await expect(
+        acquireBrowser(["--no-sandbox"], { enableBrowserPool: false, forceScreenshot: true }),
+      ).rejects.toThrow("sandbox status unavailable");
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

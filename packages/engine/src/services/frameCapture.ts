@@ -57,6 +57,10 @@ import type {
   SubTimelineWaitOutcome,
 } from "../types.js";
 import { cloneCaptureWarnings } from "./captureWarning.js";
+import {
+  createTargetRendererStatusTracker,
+  type TargetRendererStatusTracker,
+} from "./targetRendererStatus.js";
 export { isMemoryExhaustionError, isTransientBrowserError } from "./captureFailure.js";
 
 export type { CaptureOptions, CaptureResult, CaptureBufferResult, CapturePerfSummary };
@@ -69,6 +73,8 @@ export interface CaptureSession {
   /** Exact ownership token for this browser acquisition. */
   browserLease?: BrowserLease;
   page: Page;
+  /** Canary-only exact target-to-renderer checkpoint/acknowledgement hook. */
+  targetRendererStatusTracker?: TargetRendererStatusTracker;
   options: CaptureOptions;
   serverUrl: string;
   outputDir: string;
@@ -103,6 +109,11 @@ export interface CaptureSession {
   // browser-pool semantics (see the function body for the full invariant).
   pageReleased?: boolean;
   browserReleased?: boolean;
+  /**
+   * In-flight close operation shared by concurrent cleanup callers. Cleared
+   * after settlement so a later defensive call can retry any unreleased step.
+   */
+  closePromise?: Promise<void>;
   browserConsoleBuffer: string[];
   /**
    * Script resources that failed to load (request failure or HTTP >= 400).
@@ -1264,6 +1275,7 @@ async function constructCaptureSession(
 
   const page = await browser.newPage();
   onPageCreated(page);
+  const targetRendererStatusTracker = createTargetRendererStatusTracker(page);
   // Polyfill esbuild's keepNames helper inside the page.
   //
   // The engine is published as raw TypeScript (`packages/engine/package.json`
@@ -1375,6 +1387,7 @@ async function constructCaptureSession(
     browser,
     browserLease,
     page,
+    targetRendererStatusTracker,
     options: sessionOptions,
     serverUrl,
     outputDir,
@@ -2120,6 +2133,7 @@ export async function initializeSession(session: CaptureSession): Promise<void> 
     // Screenshot mode: standard navigation, rAF works normally
     await gotoEntryPage();
     logInitPhase("page.goto complete");
+    await session.targetRendererStatusTracker?.checkpoint("navigated");
 
     // Flush the GSAP proxy queue synchronously instead of waiting for
     // rAF-based batch ticks (100 ops/tick at ~16ms). In headless mode there's
@@ -2277,6 +2291,7 @@ export async function initializeSession(session: CaptureSession): Promise<void> 
 
   await gotoEntryPage();
   logInitPhase("page.goto complete");
+  await session.targetRendererStatusTracker?.checkpoint("navigated");
 
   // Flush the GSAP proxy queue synchronously. In BeginFrame mode the rAF-based
   // batch drain runs on the warmup loop's 33ms ticks — for tween-heavy
@@ -3157,6 +3172,11 @@ async function captureFrameCore(
   // with the frame the seek actually lands on, even if `time` ever isn't exactly i/fps.
   const absFrameIndex = Math.floor(time * fpsToNumber(options.fps) + 1e-9);
   if (session.staticFrames?.has(absFrameIndex) && session.lastFrameBuffer) {
+    if (session.targetRendererStatusTracker) {
+      throw new Error(
+        "Target renderer proof does not support static-frame deduplication; disable HF_STATIC_DEDUP",
+      );
+    }
     session.staticDedupCount = (session.staticDedupCount ?? 0) + 1;
     return {
       buffer: session.lastFrameBuffer,
@@ -3275,6 +3295,11 @@ async function captureFrameCore(
       screenshotBuffer = await pageScreenshotCapture(page, options);
     }
 
+    // The renderer identity is sampled only after the final pixel buffer exists.
+    // This makes the acknowledged PID evidence causal for the frame we return,
+    // rather than merely for the page-side seek that preceded capture.
+    await session.targetRendererStatusTracker?.checkpoint("frame", frameIndex);
+
     const screenshotMs = Date.now() - screenshotStart;
     const captureTimeMs = Date.now() - startTime;
 
@@ -3369,6 +3394,11 @@ export async function captureFrameToBufferPipelined(
   frameIndex: number,
   time: number,
 ): Promise<{ encodeResult: Promise<Buffer>; captureTimeMs: number }> {
+  if (session.targetRendererStatusTracker) {
+    throw new Error(
+      "Target renderer proof does not support pipelined worker capture; use synchronous capture",
+    );
+  }
   const { page, options } = session;
   const startTime = Date.now();
 
@@ -3514,6 +3544,11 @@ export async function recaptureDrawElementFrameForVerify(
   frameIndex: number,
   time: number,
 ): Promise<Buffer> {
+  if (session.targetRendererStatusTracker) {
+    throw new Error(
+      "Target renderer proof does not support pipelined verification recapture; use synchronous capture",
+    );
+  }
   const { page, options } = session;
   if (!session.isInitialized) {
     throw new Error("[FrameCapture] Session not initialized");
@@ -3543,6 +3578,9 @@ export async function captureFramesBatchPipelined(
   frameIndices: number[],
   times: number[],
 ): Promise<Array<{ frameIndex: number; encodeResult: Promise<Buffer> }>> {
+  if (session.targetRendererStatusTracker) {
+    throw new Error("Target renderer proof does not support batch capture; disable HF_DE_BATCH");
+  }
   const { page, options } = session;
   if (!session.isInitialized) {
     throw new Error("[FrameCapture] Session not initialized");
@@ -3669,7 +3707,7 @@ export async function discardWarmupCapture(
   }
 }
 
-export async function closeCaptureSession(session: CaptureSession): Promise<void> {
+async function closeCaptureSessionOnce(session: CaptureSession): Promise<void> {
   // Realized static-dedup telemetry: how much the cache actually helped this
   // render (vs the prediction logged at arm time). Both capture paths
   // (sequential orchestrator + parallel workers) close their session here, so
@@ -3693,15 +3731,27 @@ export async function closeCaptureSession(session: CaptureSession): Promise<void
   //
   // Naive idempotency would be unsafe under pool semantics: releaseBrowser
   // decrements pooledBrowserRefCount, so calling it twice for the same
-  // acquire could close a browser that another session still holds. We make
-  // it safe by gating each release behind a per-session "released" flag —
-  // the second call sees the flag already set and skips the release.
+  // acquire could close a browser that another session still holds. The
+  // exported wrapper coalesces concurrent calls into this one operation, and
+  // the per-session "released" flags protect later sequential/retry calls.
   //
   // We set the flag AFTER (not before) the await so that if a release throws
   // midway, the unreleased resource is retried by the outer defensive call.
   // Example: page release succeeds, browser release throws → pageReleased=true
   // but browserReleased=false → second call no-ops on page and retries browser.
   // This matches the orchestrator's intent for HDR cleanup.
+  let targetRendererStatusError: unknown;
+  if (
+    !session.pageReleased &&
+    session.page &&
+    session.targetRendererStatusTracker?.canEmitCompletedCheckpoint
+  ) {
+    try {
+      await session.targetRendererStatusTracker.checkpoint("completed");
+    } catch (error) {
+      targetRendererStatusError = error;
+    }
+  }
   if (session.workerEncodeEnabled && session.page && !session.pageReleased) {
     cleanupDrawElementWorkerEncode(session.page);
   }
@@ -3727,6 +3777,21 @@ export async function closeCaptureSession(session: CaptureSession): Promise<void
     session.browserReleased = true;
   }
   session.isInitialized = false;
+  if (targetRendererStatusError !== undefined) throw targetRendererStatusError;
+}
+
+export function closeCaptureSession(session: CaptureSession): Promise<void> {
+  if (session.closePromise) return session.closePromise;
+
+  // Defer the body by one microtask so the shared Promise is installed before
+  // any user-supplied page/tracker method can synchronously re-enter cleanup.
+  const closePromise = Promise.resolve().then(() => closeCaptureSessionOnce(session));
+  session.closePromise = closePromise;
+  const clearClosePromise = () => {
+    if (session.closePromise === closePromise) session.closePromise = undefined;
+  };
+  void closePromise.then(clearClosePromise, clearClosePromise);
+  return closePromise;
 }
 
 export function prepareCaptureSessionForReuse(

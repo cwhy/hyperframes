@@ -90,6 +90,15 @@ export {
   type AcquiredBrowser,
 } from "./services/browserManager.js";
 export {
+  BROWSER_SANDBOX_MODE_ENV,
+  assertBrowserSandboxRuntime,
+  buildDisabledBrowserFeaturesArg,
+  getBrowserSandboxLaunchArgs,
+  getBrowserSandboxProcessArgs,
+  resolveBrowserSandboxMode,
+  type BrowserSandboxMode,
+} from "./services/browserSandbox.js";
+export {
   augmentProtocolTimeoutError,
   isProtocolTimeoutError,
 } from "./services/protocolTimeoutErrorHint.js";

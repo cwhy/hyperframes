@@ -23,6 +23,12 @@ import type { Page, Browser, PuppeteerNode } from "puppeteer-core";
 import { existsSync, readdirSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
+import {
+  assertBrowserSandboxRuntime,
+  getBrowserSandboxLaunchArgs,
+  getBrowserSandboxProcessArgs,
+  resolveBrowserSandboxMode,
+} from "./browserSandbox.js";
 
 // ── PQ (SMPTE 2084) OETF ─────────────────────────────────────────────────────
 
@@ -294,10 +300,11 @@ export async function launchHdrBrowser(
 }
 
 export function buildHdrChromeArgs(width: number, height: number): string[] {
+  const browserSandboxMode = resolveBrowserSandboxMode();
+  assertBrowserSandboxRuntime(browserSandboxMode);
   return [
     "--enable-unsafe-webgpu",
-    "--no-sandbox",
-    "--disable-setuid-sandbox",
+    ...getBrowserSandboxLaunchArgs(browserSandboxMode),
     "--window-position=-10000,-10000",
     `--window-size=${width},${height}`,
     "--disable-background-timer-throttling",
@@ -308,7 +315,7 @@ export function buildHdrChromeArgs(width: number, height: number): string[] {
     "--disable-component-update",
     "--disable-default-apps",
     "--disable-sync",
-    "--no-zygote",
+    ...getBrowserSandboxProcessArgs(browserSandboxMode),
     "--force-gpu-mem-available-mb=4096",
     "--autoplay-policy=no-user-gesture-required",
   ];
