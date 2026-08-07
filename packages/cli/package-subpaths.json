@@ -1,0 +1,20 @@
+{
+  "package": "@hyperframes/cli",
+  "subpaths": {
+    "./browser-profile": {
+      "source": "./dist/browser-profile.js",
+      "runtime": {
+        "import": "./dist/browser-profile.js",
+        "default": "./dist/browser-profile.js"
+      },
+      "types": "./dist/browser-profile.d.ts",
+      "environments": ["bun", "node"]
+    },
+    "./package.json": {
+      "source": "./package.json",
+      "runtime": "./package.json",
+      "types": null,
+      "environments": ["browser", "bun", "node"]
+    }
+  }
+}

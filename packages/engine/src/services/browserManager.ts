@@ -840,6 +840,14 @@ export function buildChromeArgs(
     chromeArgs.push(WEBGPU_FLAG);
   }
 
+  // Page.captureScreenshot needs a complete software-raster pass for every
+  // frame. Disable compositor caching and partial raster only for the exact
+  // software-GPU screenshot profile; BeginFrame and hardware profiles keep
+  // their existing paths.
+  if (browserGpuMode === "software" && options.captureMode === "screenshot") {
+    chromeArgs.push("--disable-gpu-compositing", "--disable-partial-raster");
+  }
+
   // BeginFrame flags — only when using chrome-headless-shell on Linux
   if (options.captureMode !== "screenshot") {
     // SwiftShader's GPU compositor can retain a transformed layer for several
@@ -848,8 +856,8 @@ export function buildChromeArgs(
     // Page.captureScreenshot read the stale surface (the duplicate is present
     // in the raw JPEG before encoding). Keep deterministic BeginFrame capture,
     // but route compositing through Chrome's software path when the browser is
-    // already in software-GPU mode. Hardware-GPU and screenshot captures keep
-    // their existing compositor paths. Remove this workaround once the pinned
+    // already in software-GPU mode. Hardware-GPU captures keep their existing
+    // compositor path. Remove this workaround once the pinned
     // chrome-headless-shell includes https://issues.chromium.org/issues/535256667.
     if (browserGpuMode === "software") {
       chromeArgs.push("--disable-gpu-compositing");

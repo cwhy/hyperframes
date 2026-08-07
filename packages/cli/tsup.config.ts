@@ -9,6 +9,7 @@ const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), 
 
 export default defineConfig({
   entry: {
+    "browser-profile": "src/browserProfile.ts",
     cli: "src/cli.ts",
     runtimeVersion: "src/runtimeVersion.ts",
     shaderTransitionWorker: "../producer/src/services/shaderTransitionWorker.ts",
@@ -20,6 +21,11 @@ export default defineConfig({
   bundle: true,
   splitting: false,
   sourcemap: false,
+  dts: {
+    entry: {
+      "browser-profile": "src/browserProfile.ts",
+    },
+  },
   clean: true,
   banner: {
     js: `import { createRequire as __hf_createRequire } from "node:module";

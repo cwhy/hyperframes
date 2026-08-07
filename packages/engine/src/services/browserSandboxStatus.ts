@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
-import { open, rename, unlink } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 
 import type { Browser } from "puppeteer-core";
+
+import { writePrivateStatusFileAtomically } from "./privateStatusFile.js";
 
 const STATUS_URL = "chrome://sandbox";
 export const BROWSER_SANDBOX_STATUS_PATH_ENV = "PRODUCER_SANDBOX_STATUS_PATH";
@@ -30,6 +30,47 @@ export interface BrowserSandboxStatusV1 {
 interface CapturedSandboxPage {
   bodyText: string;
   rows: BrowserSandboxStatusRow[];
+}
+
+function captureSandboxPageInBrowser(): CapturedSandboxPage {
+  const normalize = (value: string | null | undefined): string =>
+    (value ?? "").replace(/\s+/g, " ").trim();
+  const collectTableRows = (): BrowserSandboxStatusRow[] =>
+    Array.from(document.querySelectorAll("tr")).flatMap((tableRow) => {
+      const cells = Array.from(tableRow.querySelectorAll("th, td"));
+      if (cells.length < 2) return [];
+      const label = normalize(cells[0]?.textContent);
+      const value = normalize(
+        cells
+          .slice(1)
+          .map((cell) => cell.textContent ?? "")
+          .join(" "),
+      );
+      return label && value ? [{ label, value }] : [];
+    });
+  const collectDefinitionRows = (): BrowserSandboxStatusRow[] =>
+    Array.from(document.querySelectorAll("dt")).flatMap((term) => {
+      const description = term.nextElementSibling;
+      if (!description || description.tagName.toLowerCase() !== "dd") return [];
+      const label = normalize(term.textContent);
+      const value = normalize(description.textContent);
+      return label && value ? [{ label, value }] : [];
+    });
+  const collectTextRows = (bodyText: string): BrowserSandboxStatusRow[] =>
+    bodyText.split(/\r?\n/).flatMap((line) => {
+      const match = /^\s*([^:]+):\s*(.+?)\s*$/.exec(line);
+      if (!match) return [];
+      const label = normalize(match[1]);
+      const value = normalize(match[2]);
+      return label && value ? [{ label, value }] : [];
+    });
+
+  const bodyText = document.body?.innerText ?? "";
+  const structuredRows = [...collectTableRows(), ...collectDefinitionRows()];
+  return {
+    bodyText,
+    rows: structuredRows.length > 0 ? structuredRows : collectTextRows(bodyText),
+  };
 }
 
 function truncateUtf8(value: string, maximumBytes: number): { value: string; truncated: boolean } {
@@ -110,25 +151,16 @@ async function writeStatusAtomically(path: string, status: BrowserSandboxStatusV
     throw new Error("PRODUCER_SANDBOX_STATUS_PATH must be an absolute path");
   }
 
-  const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(temporaryPath, "wx", 0o600);
-    await handle.writeFile(serializeStatus(fitStatusDocument(status)), "utf8");
-    await handle.chmod(0o600);
-    const metadata = await handle.stat();
-    if (!metadata.isFile() || (metadata.mode & 0o777) !== 0o600) {
-      throw new Error("sandbox status output is not a mode-0600 regular file");
-    }
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-    await rename(temporaryPath, path);
-  } catch (error) {
-    await handle?.close().catch(() => {});
-    await unlink(temporaryPath).catch(() => {});
-    throw error;
-  }
+  await writePrivateStatusFileAtomically(
+    path,
+    serializeStatus(fitStatusDocument(status)),
+    async (handle) => {
+      const metadata = await handle.stat();
+      if (!metadata.isFile() || (metadata.mode & 0o777) !== 0o600) {
+        throw new Error("sandbox status output is not a mode-0600 regular file");
+      }
+    },
+  );
 }
 
 /**
@@ -151,45 +183,7 @@ export async function captureBrowserSandboxStatus(
   const page = await browser.newPage();
   try {
     await page.goto(STATUS_URL, { waitUntil: "domcontentloaded" });
-    const captured = await page.evaluate((): CapturedSandboxPage => {
-      const normalize = (value: string | null | undefined): string =>
-        (value ?? "").replace(/\s+/g, " ").trim();
-      const rows: BrowserSandboxStatusRow[] = [];
-
-      for (const tableRow of document.querySelectorAll("tr")) {
-        const cells = Array.from(tableRow.querySelectorAll("th, td"));
-        if (cells.length < 2) continue;
-        const label = normalize(cells[0]?.textContent);
-        const value = normalize(
-          cells
-            .slice(1)
-            .map((cell) => cell.textContent ?? "")
-            .join(" "),
-        );
-        if (label && value) rows.push({ label, value });
-      }
-
-      for (const term of document.querySelectorAll("dt")) {
-        const description = term.nextElementSibling;
-        if (!description || description.tagName.toLowerCase() !== "dd") continue;
-        const label = normalize(term.textContent);
-        const value = normalize(description.textContent);
-        if (label && value) rows.push({ label, value });
-      }
-
-      const bodyText = document.body?.innerText ?? "";
-      if (rows.length === 0) {
-        for (const line of bodyText.split(/\r?\n/)) {
-          const match = /^\s*([^:]+):\s*(.+?)\s*$/.exec(line);
-          if (!match) continue;
-          const label = normalize(match[1]);
-          const value = normalize(match[2]);
-          if (label && value) rows.push({ label, value });
-        }
-      }
-
-      return { bodyText, rows };
-    });
+    const captured = await page.evaluate(captureSandboxPageInBrowser);
 
     const bodyText = truncateUtf8(captured.bodyText, MAX_BODY_TEXT_BYTES);
     const rows = boundRows(captured.rows);

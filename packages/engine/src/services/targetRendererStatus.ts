@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { open, readFile, rename, unlink } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 
 import type { CDPSession, Page } from "puppeteer-core";
+
+import { writePrivateStatusFileAtomically } from "./privateStatusFile.js";
 
 export const TARGET_RENDERER_STATUS_PATH_ENV = "PRODUCER_TARGET_RENDERER_STATUS_PATH";
 export const TARGET_RENDERER_ACK_PATH_ENV = "PRODUCER_TARGET_RENDERER_ACK_PATH";
@@ -29,6 +31,14 @@ interface TraceEvent {
       }>;
     };
   };
+}
+
+type TargetRendererEvidenceEvent = TargetRendererTraceMapping["evidenceEvent"];
+
+interface TargetRendererTraceCandidate {
+  rendererPid: number;
+  url?: string;
+  evidenceEvent: TargetRendererEvidenceEvent;
 }
 
 export interface TargetRendererTraceMapping {
@@ -58,43 +68,47 @@ function isPositiveSafeInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && typeof value === "number" && value > 0;
 }
 
+function isTargetRendererEvidenceEvent(
+  name: string | undefined,
+): name is Exclude<TargetRendererEvidenceEvent, "TracingStartedInBrowser"> {
+  return name === "FrameCommittedInBrowser" || name === "ProcessReadyInBrowser";
+}
+
+function traceCandidatesForEvent(
+  event: TraceEvent,
+  frameId: string,
+): TargetRendererTraceCandidate[] {
+  const data = event.args?.data;
+  if (event.name === "TracingStartedInBrowser") {
+    return (data?.frames ?? []).flatMap<TargetRendererTraceCandidate>((frame) =>
+      frame.frame === frameId && isPositiveSafeInteger(frame.processId)
+        ? [
+            {
+              rendererPid: frame.processId,
+              url: frame.url,
+              evidenceEvent: "TracingStartedInBrowser",
+            },
+          ]
+        : [],
+    );
+  }
+  if (
+    !isTargetRendererEvidenceEvent(event.name) ||
+    data?.frame !== frameId ||
+    !isPositiveSafeInteger(data.processId)
+  ) {
+    return [];
+  }
+  return [{ rendererPid: data.processId, url: data.url, evidenceEvent: event.name }];
+}
+
 /** Resolve only the process mapped by Chromium trace metadata to the exact main frame. */
 export function resolveTargetRendererTraceMapping(
   events: readonly TraceEvent[],
   frameId: string,
   targetUrl: string,
 ): TargetRendererTraceMapping {
-  const candidates: Array<{
-    rendererPid: number;
-    url?: string;
-    evidenceEvent: TargetRendererTraceMapping["evidenceEvent"];
-  }> = [];
-
-  for (const event of events) {
-    if (event.name === "TracingStartedInBrowser") {
-      for (const frame of event.args?.data?.frames ?? []) {
-        if (frame.frame === frameId && isPositiveSafeInteger(frame.processId)) {
-          candidates.push({
-            rendererPid: frame.processId,
-            url: frame.url,
-            evidenceEvent: "TracingStartedInBrowser",
-          });
-        }
-      }
-      continue;
-    }
-    if (event.name !== "FrameCommittedInBrowser" && event.name !== "ProcessReadyInBrowser") {
-      continue;
-    }
-    const data = event.args?.data;
-    if (data?.frame === frameId && isPositiveSafeInteger(data.processId)) {
-      candidates.push({
-        rendererPid: data.processId,
-        url: data.url,
-        evidenceEvent: event.name,
-      });
-    }
-  }
+  const candidates = events.flatMap((event) => traceCandidatesForEvent(event, frameId));
 
   const exactUrlObserved = candidates.some(({ url }) => url === targetUrl);
   const latest = candidates.at(-1);
@@ -110,21 +124,7 @@ export function resolveTargetRendererTraceMapping(
 
 async function writeJsonAtomically(path: string, value: unknown): Promise<void> {
   if (!isAbsolute(path)) throw new Error("Target renderer status path must be absolute");
-  const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(temporaryPath, "wx", 0o600);
-    await handle.writeFile(`${JSON.stringify(value)}\n`, "utf8");
-    await handle.chmod(0o600);
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-    await rename(temporaryPath, path);
-  } catch (error) {
-    await handle?.close().catch(() => {});
-    await unlink(temporaryPath).catch(() => {});
-    throw error;
-  }
+  await writePrivateStatusFileAtomically(path, `${JSON.stringify(value)}\n`);
 }
 
 async function waitForAcknowledgement(

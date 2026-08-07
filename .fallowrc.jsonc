@@ -162,6 +162,25 @@
         "produceDrawElementFrame",
       ],
     },
+    // Canary control-plane consumers outside this repository use these exact
+    // environment and JSON-schema contract names when coordinating renderer
+    // PID checkpoints. They intentionally remain importable from the service
+    // module even though this workspace only consumes their runtime values.
+    {
+      "file": "packages/engine/src/services/targetRendererStatus.ts",
+      "exports": [
+        "TARGET_RENDERER_STATUS_PATH_ENV",
+        "TARGET_RENDERER_ACK_PATH_ENV",
+        "TARGET_RENDERER_STATUS_SCHEMA",
+        "TargetRendererStatusV1",
+      ],
+    },
+    // The hosted sandbox-evidence probe configures this environment contract
+    // from outside the engine package.
+    {
+      "file": "packages/engine/src/services/browserSandboxStatus.ts",
+      "exports": ["BROWSER_SANDBOX_STATUS_PATH_ENV"],
+    },
     // CLI command files: every command exports a const `examples` per the
     // convention documented in CLAUDE.md. This is a namespace barrel, not a
     // collision.

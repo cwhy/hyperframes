@@ -141,7 +141,7 @@ describe("buildChromeArgs browser GPU mode", () => {
     expect(args).not.toContain("--enable-gpu-rasterization");
   });
 
-  it("disables GPU compositing only for software BeginFrame capture", () => {
+  it("adds the screenshot raster pair only for software screenshot capture", () => {
     const softwareBeginFrame = buildChromeArgs(
       { ...base, captureMode: "beginframe" },
       { browserGpuMode: "software" },
@@ -154,10 +154,21 @@ describe("buildChromeArgs browser GPU mode", () => {
       { ...base, captureMode: "beginframe", platform: "linux" },
       { browserGpuMode: "hardware" },
     );
+    const hardwareScreenshot = buildChromeArgs(
+      { ...base, captureMode: "screenshot", platform: "linux" },
+      { browserGpuMode: "hardware" },
+    );
 
     expect(softwareBeginFrame).toContain("--disable-gpu-compositing");
-    expect(softwareScreenshot).not.toContain("--disable-gpu-compositing");
+    expect(softwareBeginFrame).not.toContain("--disable-partial-raster");
+    expect(softwareBeginFrame).toContain("--run-all-compositor-stages-before-draw");
+    expect(softwareScreenshot).toContain("--disable-gpu-compositing");
+    expect(softwareScreenshot).toContain("--disable-partial-raster");
     expect(hardwareBeginFrame).not.toContain("--disable-gpu-compositing");
+    expect(hardwareBeginFrame).not.toContain("--disable-partial-raster");
+    expect(hardwareScreenshot).not.toContain("--disable-gpu-compositing");
+    expect(hardwareScreenshot).not.toContain("--disable-partial-raster");
+    expect(softwareScreenshot).not.toContain("--run-all-compositor-stages-before-draw");
   });
 
   it("uses Metal-backed ANGLE for hardware browser GPU mode on macOS", () => {

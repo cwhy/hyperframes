@@ -16,6 +16,14 @@
     "dist"
   ],
   "type": "module",
+  "exports": {
+    "./browser-profile": {
+      "types": "./dist/browser-profile.d.ts",
+      "import": "./dist/browser-profile.js",
+      "default": "./dist/browser-profile.js"
+    },
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "test": "vitest run",
     "dev": "tsx src/cli.ts",
