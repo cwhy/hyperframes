@@ -210,6 +210,20 @@ describe("buildChromeArgs browser GPU mode", () => {
     expect(disabledFeatures).not.toContain("IsolateOrigins");
     expect(disabledFeatures).not.toContain("site-per-process");
   });
+
+  it("keeps site isolation in container-compatible no-sandbox mode", () => {
+    process.env.PRODUCER_BROWSER_SANDBOX_MODE = "container-compatible";
+
+    const args = buildChromeArgs({ ...base, platform: "linux" });
+
+    expect(args).toContain("--site-per-process");
+    expect(args).toContain("--no-sandbox");
+    expect(args).toContain("--disable-setuid-sandbox");
+    expect(args).toContain("--no-zygote");
+    const disabledFeatures = args.find((arg) => arg.startsWith("--disable-features="));
+    expect(disabledFeatures).not.toContain("IsolateOrigins");
+    expect(disabledFeatures).not.toContain("site-per-process");
+  });
 });
 
 describe("browser launch capture-mode contract", () => {

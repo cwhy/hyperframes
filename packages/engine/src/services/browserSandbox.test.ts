@@ -30,9 +30,25 @@ describe("browser sandbox policy", () => {
     ).toBe("--disable-features=AudioServiceOutOfProcess,Translate");
   });
 
+  it("keeps site isolation while disabling only the incompatible OS sandbox in container mode", () => {
+    expect(resolveBrowserSandboxMode(" container-compatible ")).toBe("container-compatible");
+    expect(getBrowserSandboxLaunchArgs("container-compatible")).toEqual([
+      "--site-per-process",
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+    ]);
+    expect(getBrowserSandboxProcessArgs("container-compatible")).toEqual(["--no-zygote"]);
+    expect(
+      buildDisabledBrowserFeaturesArg(
+        ["AudioServiceOutOfProcess", "IsolateOrigins", "site-per-process", "Translate"],
+        "container-compatible",
+      ),
+    ).toBe("--disable-features=AudioServiceOutOfProcess,Translate");
+  });
+
   it("rejects unknown modes instead of silently weakening the browser policy", () => {
     expect(() => resolveBrowserSandboxMode("enabled")).toThrow(
-      'PRODUCER_BROWSER_SANDBOX_MODE must be "legacy-unsafe" or "strict"',
+      'PRODUCER_BROWSER_SANDBOX_MODE must be "container-compatible", "legacy-unsafe", or "strict"',
     );
   });
 
@@ -49,5 +65,14 @@ describe("browser sandbox policy", () => {
     expect(() =>
       assertBrowserSandboxRuntime("strict", { platform: "linux", uid: undefined }),
     ).toThrow("requires HyperFrames to verify a non-root Linux user");
+  });
+
+  it("requires a non-root Linux user in container-compatible mode", () => {
+    expect(() =>
+      assertBrowserSandboxRuntime("container-compatible", { platform: "linux", uid: 0 }),
+    ).toThrow("requires HyperFrames to run as a non-root user");
+    expect(() =>
+      assertBrowserSandboxRuntime("container-compatible", { platform: "linux", uid: 1000 }),
+    ).not.toThrow();
   });
 });

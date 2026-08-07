@@ -78,6 +78,14 @@ Strict mode refuses to launch on Linux unless HyperFrames can verify that it is 
 
 This setting governs browsers launched by the render engine. Auxiliary CLI commands that launch their own browser are outside this contract.
 
+For non-root containers whose outer runtime rejects Chromium's nested Linux namespace sandbox, `container-compatible` disables the Chromium OS sandbox but keeps `--site-per-process` and prevents the render profile from disabling `IsolateOrigins` or `site-per-process`:
+
+```bash
+PRODUCER_BROWSER_SANDBOX_MODE=container-compatible hyperframes render ./composition
+```
+
+This is not equivalent to strict mode. The container or VM becomes the primary process-isolation boundary, so it should be ephemeral, credential-free during untrusted execution, and protected by platform-level network and resource controls.
+
 Trusted renderer health checks can additionally set `PRODUCER_SANDBOX_STATUS_PATH` to an absolute file path. Before any composition page is opened, HyperFrames uses the final render browser itself to load `chrome://sandbox` and atomically writes a bounded, mode-`0600` JSON status record. The browser launch fails if that opted-in capture cannot complete. This record is runtime diagnostic evidence, not a cryptographic attestation or a substitute for container isolation.
 
 ## Documentation

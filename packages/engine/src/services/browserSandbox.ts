@@ -1,6 +1,6 @@
 export const BROWSER_SANDBOX_MODE_ENV = "PRODUCER_BROWSER_SANDBOX_MODE";
 
-export type BrowserSandboxMode = "legacy-unsafe" | "strict";
+export type BrowserSandboxMode = "container-compatible" | "legacy-unsafe" | "strict";
 
 export function resolveBrowserSandboxMode(
   rawValue: string | undefined = process.env[BROWSER_SANDBOX_MODE_ENV],
@@ -9,9 +9,9 @@ export function resolveBrowserSandboxMode(
   if (value === undefined || value === "" || value === "legacy-unsafe") {
     return "legacy-unsafe";
   }
-  if (value === "strict") return value;
+  if (value === "container-compatible" || value === "strict") return value;
   throw new Error(
-    `${BROWSER_SANDBOX_MODE_ENV} must be "legacy-unsafe" or "strict"; received ${JSON.stringify(rawValue)}`,
+    `${BROWSER_SANDBOX_MODE_ENV} must be "container-compatible", "legacy-unsafe", or "strict"; received ${JSON.stringify(rawValue)}`,
   );
 }
 
@@ -22,20 +22,24 @@ export function assertBrowserSandboxRuntime(
     uid: process.getuid?.(),
   },
 ): void {
-  if (mode === "strict" && runtime.platform === "linux" && runtime.uid === undefined) {
+  if (mode !== "legacy-unsafe" && runtime.platform === "linux" && runtime.uid === undefined) {
     throw new Error(
-      `${BROWSER_SANDBOX_MODE_ENV}=strict requires HyperFrames to verify a non-root Linux user`,
+      `${BROWSER_SANDBOX_MODE_ENV}=${mode} requires HyperFrames to verify a non-root Linux user`,
     );
   }
-  if (mode === "strict" && runtime.platform === "linux" && runtime.uid === 0) {
+  if (mode !== "legacy-unsafe" && runtime.platform === "linux" && runtime.uid === 0) {
     throw new Error(
-      `${BROWSER_SANDBOX_MODE_ENV}=strict requires HyperFrames to run as a non-root user`,
+      `${BROWSER_SANDBOX_MODE_ENV}=${mode} requires HyperFrames to run as a non-root user`,
     );
   }
 }
 
 export function getBrowserSandboxLaunchArgs(mode: BrowserSandboxMode): string[] {
-  return mode === "strict" ? ["--site-per-process"] : ["--no-sandbox", "--disable-setuid-sandbox"];
+  if (mode === "strict") return ["--site-per-process"];
+  if (mode === "container-compatible") {
+    return ["--site-per-process", "--no-sandbox", "--disable-setuid-sandbox"];
+  }
+  return ["--no-sandbox", "--disable-setuid-sandbox"];
 }
 
 export function getBrowserSandboxProcessArgs(mode: BrowserSandboxMode): string[] {
@@ -47,7 +51,7 @@ export function buildDisabledBrowserFeaturesArg(
   mode: BrowserSandboxMode,
 ): string {
   const disabledFeatures =
-    mode === "strict"
+    mode !== "legacy-unsafe"
       ? features.filter((feature) => feature !== "IsolateOrigins" && feature !== "site-per-process")
       : [...features];
   return `--disable-features=${disabledFeatures.join(",")}`;
