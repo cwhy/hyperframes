@@ -246,6 +246,7 @@ export class TargetRendererStatusTracker {
   readonly #browserPid: number;
   readonly #rendererPids = new Set<number>();
   #sequence = 0;
+  #state: "empty" | "checkpointing" | "active" | "failed" | "completed" = "empty";
 
   constructor(page: Page, statusPath: string, ackPath: string, browserPid: number) {
     this.#page = page;
@@ -254,65 +255,119 @@ export class TargetRendererStatusTracker {
     this.#browserPid = browserPid;
   }
 
-  get hasCheckpoint(): boolean {
-    return this.#sequence > 0;
+  /**
+   * A terminal `completed` checkpoint is valid only after at least one prior
+   * checkpoint was acknowledged and no later checkpoint failed. In particular,
+   * cleanup must not replace an unacknowledged status with a misleading
+   * `completed` status.
+   */
+  get canEmitCompletedCheckpoint(): boolean {
+    return this.#state === "active";
+  }
+
+  #beginCheckpoint(phase: TargetRendererCheckpointPhase): void {
+    if (this.#state === "failed") {
+      throw new Error("Target renderer checkpoint protocol has already failed");
+    }
+    if (this.#state === "completed") {
+      throw new Error("Target renderer checkpoint protocol has already completed");
+    }
+    if (this.#state === "checkpointing") {
+      // Never queue or overlap status-file writes. A second caller means the
+      // observed sequence can no longer prove one ordered render, so poison the
+      // protocol and leave the first caller's status as the final evidence.
+      this.#state = "failed";
+      throw new Error("Target renderer checkpoint protocol does not allow concurrent calls");
+    }
+    if (phase === "completed" && this.#state !== "active") {
+      throw new Error("Target renderer completion requires an acknowledged checkpoint");
+    }
+
+    this.#state = "checkpointing";
+  }
+
+  #finishCheckpoint(phase: TargetRendererCheckpointPhase): void {
+    if (this.#state !== "checkpointing") {
+      // A concurrent caller may have invalidated the protocol while this call
+      // was awaiting its ACK or detaching CDP sessions. It must not be allowed
+      // to restore the tracker to an apparently healthy state.
+      this.#state = "failed";
+      throw new Error("Target renderer checkpoint protocol was invalidated while in flight");
+    }
+    this.#state = phase === "completed" ? "completed" : "active";
+  }
+
+  async #collectStatus(
+    pageSession: CDPSession,
+    browserSession: CDPSession,
+    phase: TargetRendererCheckpointPhase,
+    frameIndex?: number,
+  ): Promise<TargetRendererStatusV1> {
+    const tracePromise = collectTraceSnapshot(pageSession);
+    try {
+      const [events, frameTreeResult, targetInfoResult, processInfoResult] = await Promise.all([
+        tracePromise,
+        pageSession.send("Page.getFrameTree"),
+        pageSession.send("Target.getTargetInfo"),
+        browserSession.send("SystemInfo.getProcessInfo"),
+      ]);
+      const frame = frameTreeResult.frameTree.frame;
+      const target = targetInfoResult.targetInfo;
+      const targetUrl = this.#page.url();
+      if (frame.url !== targetUrl || target.url !== targetUrl || target.type !== "page") {
+        throw new Error("Page, frame-tree, and target metadata do not identify one exact page");
+      }
+
+      const mapping = resolveTargetRendererTraceMapping(events, frame.id, targetUrl);
+      const processInfo = processInfoResult.processInfo.find(
+        ({ id }) => id === mapping.rendererPid,
+      );
+      if (processInfo?.type !== "renderer") {
+        throw new Error("Mapped target PID is not a live Chromium renderer process");
+      }
+
+      this.#rendererPids.add(mapping.rendererPid);
+      return {
+        schemaVersion: TARGET_RENDERER_STATUS_SCHEMA,
+        sequence: ++this.#sequence,
+        phase,
+        ...(frameIndex === undefined ? {} : { frameIndex }),
+        capturedAt: new Date().toISOString(),
+        browserPid: this.#browserPid,
+        targetId: target.targetId,
+        targetType: target.type,
+        frameId: frame.id,
+        targetUrl,
+        rendererPid: mapping.rendererPid,
+        rendererPids: [...this.#rendererPids],
+        processInfoType: processInfo.type,
+        traceEvidenceEvent: mapping.evidenceEvent,
+      };
+    } finally {
+      // Promise.all rejects as soon as any metadata request fails. Do not detach
+      // the CDP sessions until tracing has reached its own bounded cleanup path.
+      await tracePromise.catch(() => {});
+    }
   }
 
   async checkpoint(phase: TargetRendererCheckpointPhase, frameIndex?: number): Promise<void> {
-    const pageSession = await this.#page.createCDPSession();
+    this.#beginCheckpoint(phase);
+    let pageSession: CDPSession | undefined;
     let browserSession: CDPSession | undefined;
     try {
+      pageSession = await this.#page.createCDPSession();
       browserSession = await this.#page.browser().target().createCDPSession();
-      const tracePromise = collectTraceSnapshot(pageSession);
-      try {
-        const [events, frameTreeResult, targetInfoResult, processInfoResult] = await Promise.all([
-          tracePromise,
-          pageSession.send("Page.getFrameTree"),
-          pageSession.send("Target.getTargetInfo"),
-          browserSession.send("SystemInfo.getProcessInfo"),
-        ]);
-        const frame = frameTreeResult.frameTree.frame;
-        const target = targetInfoResult.targetInfo;
-        const targetUrl = this.#page.url();
-        if (frame.url !== targetUrl || target.url !== targetUrl || target.type !== "page") {
-          throw new Error("Page, frame-tree, and target metadata do not identify one exact page");
-        }
-
-        const mapping = resolveTargetRendererTraceMapping(events, frame.id, targetUrl);
-        const processInfo = processInfoResult.processInfo.find(
-          ({ id }) => id === mapping.rendererPid,
-        );
-        if (processInfo?.type !== "renderer") {
-          throw new Error("Mapped target PID is not a live Chromium renderer process");
-        }
-
-        this.#rendererPids.add(mapping.rendererPid);
-        const status: TargetRendererStatusV1 = {
-          schemaVersion: TARGET_RENDERER_STATUS_SCHEMA,
-          sequence: ++this.#sequence,
-          phase,
-          ...(frameIndex === undefined ? {} : { frameIndex }),
-          capturedAt: new Date().toISOString(),
-          browserPid: this.#browserPid,
-          targetId: target.targetId,
-          targetType: target.type,
-          frameId: frame.id,
-          targetUrl,
-          rendererPid: mapping.rendererPid,
-          rendererPids: [...this.#rendererPids],
-          processInfoType: processInfo.type,
-          traceEvidenceEvent: mapping.evidenceEvent,
-        };
-        await writeJsonAtomically(this.#statusPath, status);
-        await waitForAcknowledgement(this.#ackPath, status);
-      } finally {
-        // Promise.all rejects as soon as any metadata request fails. Do not detach
-        // the CDP sessions until tracing has reached its own bounded cleanup path.
-        await tracePromise.catch(() => {});
-      }
+      const status = await this.#collectStatus(pageSession, browserSession, phase, frameIndex);
+      await writeJsonAtomically(this.#statusPath, status);
+      await waitForAcknowledgement(this.#ackPath, status);
+    } catch (error) {
+      this.#state = "failed";
+      throw error;
     } finally {
       await Promise.all([
-        withTimeout(pageSession.detach(), TRACE_TIMEOUT_MS, "Page CDP detach").catch(() => {}),
+        pageSession
+          ? withTimeout(pageSession.detach(), TRACE_TIMEOUT_MS, "Page CDP detach").catch(() => {})
+          : undefined,
         browserSession
           ? withTimeout(browserSession.detach(), TRACE_TIMEOUT_MS, "Browser CDP detach").catch(
               () => {},
@@ -320,6 +375,7 @@ export class TargetRendererStatusTracker {
           : undefined,
       ]);
     }
+    this.#finishCheckpoint(phase);
   }
 }
 

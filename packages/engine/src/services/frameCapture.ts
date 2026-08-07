@@ -109,6 +109,11 @@ export interface CaptureSession {
   // browser-pool semantics (see the function body for the full invariant).
   pageReleased?: boolean;
   browserReleased?: boolean;
+  /**
+   * In-flight close operation shared by concurrent cleanup callers. Cleared
+   * after settlement so a later defensive call can retry any unreleased step.
+   */
+  closePromise?: Promise<void>;
   browserConsoleBuffer: string[];
   /**
    * Script resources that failed to load (request failure or HTTP >= 400).
@@ -3605,7 +3610,7 @@ export async function discardWarmupCapture(
   }
 }
 
-export async function closeCaptureSession(session: CaptureSession): Promise<void> {
+async function closeCaptureSessionOnce(session: CaptureSession): Promise<void> {
   // Realized static-dedup telemetry: how much the cache actually helped this
   // render (vs the prediction logged at arm time). Both capture paths
   // (sequential orchestrator + parallel workers) close their session here, so
@@ -3629,9 +3634,9 @@ export async function closeCaptureSession(session: CaptureSession): Promise<void
   //
   // Naive idempotency would be unsafe under pool semantics: releaseBrowser
   // decrements pooledBrowserRefCount, so calling it twice for the same
-  // acquire could close a browser that another session still holds. We make
-  // it safe by gating each release behind a per-session "released" flag —
-  // the second call sees the flag already set and skips the release.
+  // acquire could close a browser that another session still holds. The
+  // exported wrapper coalesces concurrent calls into this one operation, and
+  // the per-session "released" flags protect later sequential/retry calls.
   //
   // We set the flag AFTER (not before) the await so that if a release throws
   // midway, the unreleased resource is retried by the outer defensive call.
@@ -3639,7 +3644,11 @@ export async function closeCaptureSession(session: CaptureSession): Promise<void
   // but browserReleased=false → second call no-ops on page and retries browser.
   // This matches the orchestrator's intent for HDR cleanup.
   let targetRendererStatusError: unknown;
-  if (!session.pageReleased && session.page && session.targetRendererStatusTracker?.hasCheckpoint) {
+  if (
+    !session.pageReleased &&
+    session.page &&
+    session.targetRendererStatusTracker?.canEmitCompletedCheckpoint
+  ) {
     try {
       await session.targetRendererStatusTracker.checkpoint("completed");
     } catch (error) {
@@ -3672,6 +3681,20 @@ export async function closeCaptureSession(session: CaptureSession): Promise<void
   }
   session.isInitialized = false;
   if (targetRendererStatusError !== undefined) throw targetRendererStatusError;
+}
+
+export function closeCaptureSession(session: CaptureSession): Promise<void> {
+  if (session.closePromise) return session.closePromise;
+
+  // Defer the body by one microtask so the shared Promise is installed before
+  // any user-supplied page/tracker method can synchronously re-enter cleanup.
+  const closePromise = Promise.resolve().then(() => closeCaptureSessionOnce(session));
+  session.closePromise = closePromise;
+  const clearClosePromise = () => {
+    if (session.closePromise === closePromise) session.closePromise = undefined;
+  };
+  void closePromise.then(clearClosePromise, clearClosePromise);
+  return closePromise;
 }
 
 export function prepareCaptureSessionForReuse(

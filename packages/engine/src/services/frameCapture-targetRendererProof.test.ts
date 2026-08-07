@@ -6,6 +6,7 @@ import {
   captureFramesBatchPipelined,
   captureFrameToBuffer,
   captureFrameToBufferPipelined,
+  closeCaptureSession,
   recaptureDrawElementFrameForVerify,
 } from "./frameCapture.js";
 
@@ -14,6 +15,31 @@ function proofSession(overrides: Partial<CaptureSession> = {}): CaptureSession {
     targetRendererStatusTracker: {},
     ...overrides,
   } as unknown as CaptureSession;
+}
+
+type ProofTracker = NonNullable<CaptureSession["targetRendererStatusTracker"]>;
+
+function cleanupProofSession({
+  canEmitCompletedCheckpoint,
+  checkpoint,
+  close,
+  release,
+}: {
+  canEmitCompletedCheckpoint: boolean;
+  checkpoint: ProofTracker["checkpoint"];
+  close: () => Promise<void>;
+  release: () => Promise<void>;
+}): CaptureSession {
+  return proofSession({
+    browser: {},
+    browserLease: { release, forceRelease: vi.fn() },
+    page: { close },
+    isInitialized: true,
+    targetRendererStatusTracker: {
+      canEmitCompletedCheckpoint,
+      checkpoint,
+    } as ProofTracker,
+  });
 }
 
 describe("target renderer frame proof", () => {
@@ -88,5 +114,73 @@ describe("target renderer frame proof", () => {
     await expect(captureFramesBatchPipelined(session, [0], [0])).rejects.toThrow(
       "does not support batch capture",
     );
+  });
+
+  it("does not overwrite a failed checkpoint with completed during generic cleanup", async () => {
+    const checkpoint = vi.fn();
+    const close = vi.fn(async () => {});
+    const release = vi.fn(async () => {});
+    const session = cleanupProofSession({
+      canEmitCompletedCheckpoint: false,
+      checkpoint,
+      close,
+      release,
+    });
+
+    await closeCaptureSession(session);
+
+    expect(checkpoint).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("emits completed during cleanup after an acknowledged checkpoint", async () => {
+    const checkpoint = vi.fn(async () => {});
+    const session = cleanupProofSession({
+      canEmitCompletedCheckpoint: true,
+      checkpoint,
+      close: vi.fn(async () => {}),
+      release: vi.fn(async () => {}),
+    });
+
+    await closeCaptureSession(session);
+
+    expect(checkpoint).toHaveBeenCalledOnce();
+    expect(checkpoint).toHaveBeenCalledWith("completed");
+  });
+
+  it("shares one completion and resource release across concurrent cleanup calls", async () => {
+    let resolveCompletion = () => {};
+    const completion = new Promise<void>((resolve) => {
+      resolveCompletion = resolve;
+    });
+    const checkpoint = vi.fn(() => completion);
+    const close = vi.fn(async () => {});
+    const release = vi.fn(async () => {});
+    const session = cleanupProofSession({
+      canEmitCompletedCheckpoint: true,
+      checkpoint,
+      close,
+      release,
+    });
+
+    const firstClose = closeCaptureSession(session);
+    const concurrentClose = closeCaptureSession(session);
+
+    expect(concurrentClose).toBe(firstClose);
+    await Promise.resolve();
+    expect(checkpoint).toHaveBeenCalledOnce();
+    expect(checkpoint).toHaveBeenCalledWith("completed");
+    expect(close).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+
+    resolveCompletion();
+    await Promise.all([firstClose, concurrentClose]);
+
+    expect(close).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledOnce();
+    expect(session.pageReleased).toBe(true);
+    expect(session.browserReleased).toBe(true);
+    expect(session.closePromise).toBeUndefined();
   });
 });
